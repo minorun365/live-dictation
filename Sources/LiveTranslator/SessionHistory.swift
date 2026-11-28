@@ -11,9 +11,9 @@ enum TranscriptionMode: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .japanese: "日本語"
-        case .inPerson: "対面"
-        case .englishTranslation: "英語→日本語"
-        case .inPersonEnglish: "対面・英語→日本語"
+        case .inPerson: "対面・日本語"
+        case .englishTranslation: "英語"
+        case .inPersonEnglish: "対面・英語"
         }
     }
 
@@ -43,6 +43,20 @@ enum TranscriptionMode: String, CaseIterable, Identifiable {
     /// Whether the screen is recorded alongside the audio. In a meeting room the Mac's
     /// own screen shows nothing worth keeping, and it costs about 22MB per minute.
     var capturesScreen: Bool { self != .inPerson && self != .inPersonEnglish }
+
+    /// Whether the recording is of people sitting in the same room.
+    var isInPerson: Bool { self == .inPerson || self == .inPersonEnglish }
+
+    /// The window picks the mode on two independent axes — in a room or not, and the
+    /// spoken language — so it rebuilds the mode from those two choices.
+    init(inPerson: Bool, english: Bool) {
+        switch (inPerson, english) {
+        case (false, false): self = .japanese
+        case (true, false): self = .inPerson
+        case (false, true): self = .englishTranslation
+        case (true, true): self = .inPersonEnglish
+        }
+    }
 
     /// The web-meeting mode to move to when a meeting app takes the microphone during
     /// a room recording. A room booked only to sit in on a Zoom call still lands on the

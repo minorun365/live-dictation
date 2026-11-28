@@ -36,20 +36,43 @@ struct ContentView: View {
 
                 Spacer()
 
-                Picker(
-                    "文字起こしモード",
-                    selection: Binding(
-                        get: { model.currentMode },
-                        set: { model.selectMode($0) }
+                // Two independent choices: in a room or not, and the spoken language.
+                // Web meetings are the usual case, so "in a room" is a checkbox and only
+                // the language is a picker.
+                HStack(spacing: 14) {
+                    Toggle(
+                        "対面",
+                        isOn: Binding(
+                            get: { model.currentMode.isInPerson },
+                            set: { inPerson in
+                                model.selectMode(TranscriptionMode(
+                                    inPerson: inPerson,
+                                    english: model.currentMode.translatesEnglish
+                                ))
+                            }
+                        )
                     )
-                ) {
-                    ForEach(TranscriptionMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
+                    .toggleStyle(.checkbox)
+
+                    Picker(
+                        "話す言語",
+                        selection: Binding(
+                            get: { model.currentMode.translatesEnglish },
+                            set: { english in
+                                model.selectMode(TranscriptionMode(
+                                    inPerson: model.currentMode.isInPerson,
+                                    english: english
+                                ))
+                            }
+                        )
+                    ) {
+                        Text("日本語").tag(false)
+                        Text("英語").tag(true)
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 160)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 420)
                 .disabled(model.isRecording)
 
                 Button("保存先を開く") {
