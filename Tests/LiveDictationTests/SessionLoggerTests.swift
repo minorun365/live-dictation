@@ -123,7 +123,12 @@ struct SessionLoggerTests {
 
         let transcriptURL = logger.directoryURL.appendingPathComponent("transcript.md")
         let eventsURL = logger.directoryURL.appendingPathComponent("events.jsonl")
-        guard FileManager.default.fileExists(atPath: transcriptURL.path),
+        let formatVersion = try String(
+            contentsOf: logger.directoryURL.appendingPathComponent("format-version.txt"),
+            encoding: .utf8
+        )
+        guard formatVersion == String(SessionLogger.formatVersion),
+              FileManager.default.fileExists(atPath: transcriptURL.path),
               FileManager.default.fileExists(atPath: eventsURL.path) else {
             throw SelfTestError.missingLogFiles
         }

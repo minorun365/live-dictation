@@ -53,6 +53,11 @@ final class SessionLogger {
         FileManager.default.createFile(atPath: phrasesURL.path, contents: nil)
         phrasesHandle = try FileHandle(forWritingTo: phrasesURL)
         try mode.rawValue.write(to: modeURL, atomically: true, encoding: .utf8)
+        try String(Self.formatVersion).write(
+            to: directoryURL.appendingPathComponent("format-version.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
         updateTitle("音声セッション")
         writeTranscript(TranscriptSnapshot(english: "", japanese: "", summary: ""))
         lastTranscriptWrite = startedAt
@@ -69,6 +74,11 @@ final class SessionLogger {
             .appendingPathComponent("LiveTranslator", isDirectory: true)
             .appendingPathComponent("Sessions", isDirectory: true)
     }
+
+    /// The layout of a session folder, written to `format-version.txt` and described
+    /// in docs/session-format.md. Raise it when a tool reading the folder would have
+    /// to change. Folders from before version 2 have no such file.
+    static let formatVersion = 2
 
     /// How often `transcript.md` is rewritten while results keep arriving.
     static let transcriptInterval: TimeInterval = 10
