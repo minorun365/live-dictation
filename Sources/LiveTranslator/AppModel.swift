@@ -430,6 +430,11 @@ final class AppModel: NSObject, ObservableObject {
                 response.targetText
             )
             recordingSession.recentSummaryWindow.append(response.targetText)
+            recordingSession.logger.appendPhrase(
+                language: "ja",
+                text: response.targetText,
+                source: finalWork.sourceText
+            )
             updateSavedTranscript(for: recordingSession)
             recordingSession.logger.appendTranslation(
                 source: finalWork.sourceText,
@@ -809,7 +814,7 @@ final class AppModel: NSObject, ObservableObject {
                 : nil
         )
 
-        updateSavedTranscript(for: recordingSession)
+        updateSavedTranscript(for: recordingSession, force: true)
         recordingSession.logger.appendEvent(type: "session_stopped", payload: [:])
         recordingSession.logger.close()
         sessionRegistry.finish(id: recordingSession.id)
@@ -1027,10 +1032,7 @@ final class AppModel: NSObject, ObservableObject {
             enqueueTranslation(sourceText: text, isFinal: false, in: recordingSession)
         }
 
-        recordingSession.logger.appendRecognition(
-            text: sessionEnglishText(for: recordingSession),
-            isFinal: isFinal
-        )
+        recordingSession.logger.appendRecognition(text: text, isFinal: isFinal)
         updateSavedTranscript(for: recordingSession)
         if sessionRegistry.isActive(id: recordingSession.id) {
             englishText = joinEnglish(
@@ -1060,12 +1062,19 @@ final class AppModel: NSObject, ObservableObject {
             recordingSession.recentSummaryWindow.append(
                 labelled ? "\(speaker.label)：\(text)" : text
             )
+            recordingSession.logger.appendPhrase(
+                language: "ja",
+                text: text,
+                speaker: labelled ? speaker : nil,
+                startSeconds: startSeconds
+            )
+            // Only a commit changes the finalized text, so it is not rebuilt for
+            // every partial result.
+            recordingSession.sessionFinalizedJapanese =
+                recordingSession.speakerTranscript.finalizedText
         } else {
             recordingSession.speakerTranscript.setVolatile(speaker: speaker, text: text)
         }
-
-        recordingSession.sessionFinalizedJapanese =
-            recordingSession.speakerTranscript.finalizedText
 
         recordingSession.logger.appendRecognition(
             speaker: labelled ? speaker : nil,
@@ -1093,6 +1102,11 @@ final class AppModel: NSObject, ObservableObject {
             recordingSession.recentSummaryWindow.append(
                 labelled ? "\(speaker.label)：\(pending)" : pending
             )
+            recordingSession.logger.appendPhrase(
+                language: "ja",
+                text: pending,
+                speaker: labelled ? speaker : nil
+            )
         }
         recordingSession.sessionFinalizedJapanese =
             recordingSession.speakerTranscript.finalizedText
@@ -1119,6 +1133,7 @@ final class AppModel: NSObject, ObservableObject {
             recordingSession.sessionFinalizedEnglish,
             text
         )
+        recordingSession.logger.appendPhrase(language: "en", text: text)
     }
 
     private func enqueueTranslation(
@@ -1169,6 +1184,7 @@ final class AppModel: NSObject, ObservableObject {
         }
         recordingSession.summaryTask?.cancel()
         recordingSession.summaryTask = nil
+        updateSavedTranscript(for: recordingSession, force: true)
         recordingSession.logger.close()
     }
 
@@ -1201,12 +1217,18 @@ final class AppModel: NSObject, ObservableObject {
         )
     }
 
-    private func updateSavedTranscript(for recordingSession: RecordingSession) {
-        recordingSession.logger.updateTranscript(
-            english: sessionEnglishText(for: recordingSession),
-            japanese: sessionJapaneseText(for: recordingSession),
-            summary: recordingSession.sessionSummaryText
-        )
+    /// `force` is for the moments the file must be complete: when recording stops.
+    private func updateSavedTranscript(
+        for recordingSession: RecordingSession,
+        force: Bool = false
+    ) {
+        recordingSession.logger.updateTranscript(force: force) {
+            TranscriptSnapshot(
+                english: sessionEnglishText(for: recordingSession),
+                japanese: sessionJapaneseText(for: recordingSession),
+                summary: recordingSession.sessionSummaryText
+            )
+        }
     }
 
     private func startSummaryLoop(for recordingSession: RecordingSession) {
@@ -1226,6 +1248,11 @@ final class AppModel: NSObject, ObservableObject {
 
                 guard let self,
                       self.sessionRegistry.isActive(id: recordingSession.id) else { return }
+                // Catches up the saved transcript when the last results arrived
+                // inside the write interval and nothing has come since.
+                if recordingSession.logger.isTranscriptBehind {
+                    self.updateSavedTranscript(for: recordingSession, force: true)
+                }
                 await self.refreshRecentSummary(for: recordingSession)
             }
         }

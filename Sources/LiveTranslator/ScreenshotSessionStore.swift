@@ -4,11 +4,9 @@ import ImageIO
 import UniformTypeIdentifiers
 
 actor ScreenshotSessionStore {
-    /// How a store decides which frames to write.
+    /// How a store decides that the screen changed. A frame is written only when it
+    /// differs from the last written one, or after `keepAliveMilliseconds` without one.
     struct Policy: Sendable {
-        /// Write every frame (the meeting-window stream), or only frames that differ
-        /// from the last written one (the full-screen stream).
-        let savesOnlyChanges: Bool
         /// Side of the grayscale thumbnail the change test compares.
         let thumbnailSide: Int
         /// A frame is kept anyway after this long without one.
@@ -16,22 +14,24 @@ actor ScreenshotSessionStore {
         /// The full-screen stream counts pixels that changed by more than this
         /// (0–255), so one new chat line is caught but a blinking caret is not.
         let pixelDelta: Int
-        /// Mean difference (every frame) or share of changed pixels (changes only)
-        /// at which a frame counts as changed.
+        /// Mean difference (when `pixelDelta` is 0) or share of changed pixels at
+        /// which a frame counts as changed.
         let threshold: Double
         let timelineIntro: String
 
-        static let everyFrame = Policy(
-            savesOnlyChanges: false,
+        /// The meeting-window stream: looked at every second. Slides and shared
+        /// screens change as a whole, so the mean difference of a small thumbnail
+        /// is enough.
+        static let meetingWindow = Policy(
             thumbnailSide: 32,
             keepAliveMilliseconds: 30_000,
             pixelDelta: 0,
             threshold: 0.005,
-            timelineIntro: "録音中に1秒間隔で保存した画像から、画面が変化した時点と30秒ごとの画像を抽出しています。全画像は同じフォルダにあり、`index.jsonl` で撮影時刻を確認できます。"
+            timelineIntro: "録音中の会議ウィンドウを1秒ごとに確認し、画面が変化したときだけ（変化が無くても30秒に1枚）保存しています。`index.jsonl` で撮影時刻を確認できます。"
         )
 
-        static let changesOnly = Policy(
-            savesOnlyChanges: true,
+        /// The full-screen stream: looked at every 3 seconds.
+        static let fullScreen = Policy(
             thumbnailSide: 128,
             keepAliveMilliseconds: 60_000,
             pixelDelta: 24,
@@ -44,26 +44,24 @@ actor ScreenshotSessionStore {
         let capturedAt: Date
         let elapsedMilliseconds: Int64
         let file: String
-        let representative: Bool
     }
 
     private let directoryURL: URL
     private let indexHandle: FileHandle
-    private let representativesHandle: FileHandle
     private let startedAt: Date
     private let encoder: JSONEncoder
     private let policy: Policy
 
     private var sequence = 0
-    private var representativeRecords: [ScreenshotRecord] = []
-    private var lastRepresentativeThumbnail: [UInt8]?
-    private var lastRepresentativeElapsedMilliseconds: Int64?
+    private var savedRecords: [ScreenshotRecord] = []
+    private var lastSavedThumbnail: [UInt8]?
+    private var lastSavedElapsedMilliseconds: Int64?
     private var isFinished = false
 
     init(
         sessionDirectoryURL: URL,
         folder: String = "screenshots",
-        policy: Policy = .everyFrame,
+        policy: Policy = .meetingWindow,
         startedAt: Date = Date()
     ) throws {
         self.startedAt = startedAt
@@ -78,11 +76,8 @@ actor ScreenshotSessionStore {
         )
 
         let indexURL = directoryURL.appendingPathComponent("index.jsonl")
-        let representativesURL = directoryURL.appendingPathComponent("representatives.jsonl")
         FileManager.default.createFile(atPath: indexURL.path, contents: nil)
-        FileManager.default.createFile(atPath: representativesURL.path, contents: nil)
         indexHandle = try FileHandle(forWritingTo: indexURL)
-        representativesHandle = try FileHandle(forWritingTo: representativesURL)
 
         encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -98,11 +93,9 @@ actor ScreenshotSessionStore {
             Int64(capturedAt.timeIntervalSince(startedAt) * 1_000)
         )
         let thumbnail = Self.grayscaleThumbnail(of: image, side: policy.thumbnailSide)
-        let isRepresentative = shouldKeepAsRepresentative(
-            thumbnail: thumbnail,
-            elapsedMilliseconds: elapsedMilliseconds
-        )
-        if policy.savesOnlyChanges && !isRepresentative { return false }
+        guard hasChanged(thumbnail: thumbnail, elapsedMilliseconds: elapsedMilliseconds) else {
+            return false
+        }
 
         sequence += 1
         let filename = String(
@@ -117,39 +110,30 @@ actor ScreenshotSessionStore {
         let record = ScreenshotRecord(
             capturedAt: capturedAt,
             elapsedMilliseconds: elapsedMilliseconds,
-            file: filename,
-            representative: isRepresentative
+            file: filename
         )
         try append(record, to: indexHandle)
-
-        if isRepresentative {
-            representativeRecords.append(record)
-            lastRepresentativeThumbnail = thumbnail
-            lastRepresentativeElapsedMilliseconds = elapsedMilliseconds
-            try append(record, to: representativesHandle)
-        }
+        savedRecords.append(record)
+        lastSavedThumbnail = thumbnail
+        lastSavedElapsedMilliseconds = elapsedMilliseconds
         return true
     }
 
     func finish() throws {
         guard !isFinished else { return }
         isFinished = true
-        defer {
-            try? indexHandle.close()
-            try? representativesHandle.close()
-        }
+        defer { try? indexHandle.close() }
 
         try writeTimeline()
         try indexHandle.synchronize()
-        try representativesHandle.synchronize()
     }
 
-    private func shouldKeepAsRepresentative(
+    private func hasChanged(
         thumbnail: [UInt8],
         elapsedMilliseconds: Int64
     ) -> Bool {
-        guard let previous = lastRepresentativeThumbnail,
-              let previousElapsed = lastRepresentativeElapsedMilliseconds else {
+        guard let previous = lastSavedThumbnail,
+              let previousElapsed = lastSavedElapsedMilliseconds else {
             return true
         }
 
@@ -185,7 +169,7 @@ actor ScreenshotSessionStore {
     private func writeTimeline() throws {
         var markdown = "# 画面記録\n\n\(policy.timelineIntro)\n"
 
-        for record in representativeRecords {
+        for record in savedRecords {
             let elapsed = Self.elapsedLabel(milliseconds: record.elapsedMilliseconds)
             markdown += "\n## \(elapsed)\n\n![\(elapsed)](\(record.file))\n"
         }

@@ -2,7 +2,8 @@ import CoreGraphics
 import Foundation
 @preconcurrency import ScreenCaptureKit
 
-/// Saves a screenshot every second while recording.
+/// Looks at the screen every second while recording and saves a screenshot when it
+/// changed.
 ///
 /// The meeting window is captured on its own when it can be found, so the shared
 /// slides and participant names are kept even when the call sits on another display

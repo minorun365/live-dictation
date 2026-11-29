@@ -9,12 +9,17 @@ final class SessionLogger {
     let systemAudioURL: URL
 
     private let transcriptURL: URL
+    private let phrasesURL: URL
     private let eventsURL: URL
     private let titleURL: URL
     private let titleVersionURL: URL
     private let modeURL: URL
     private let mode: TranscriptionMode
     private var eventsHandle: FileHandle?
+    private var phrasesHandle: FileHandle?
+    private var lastTranscriptWrite: Date?
+    /// True while results have arrived that `transcript.md` does not show yet.
+    private(set) var isTranscriptBehind = false
     private let startedAt = Date()
     private let encoder = JSONEncoder()
 
@@ -36,6 +41,7 @@ final class SessionLogger {
         microphoneAudioURL = directoryURL.appendingPathComponent("audio-self.m4a")
         systemAudioURL = directoryURL.appendingPathComponent("audio-others.m4a")
         transcriptURL = directoryURL.appendingPathComponent("transcript.md")
+        phrasesURL = directoryURL.appendingPathComponent("transcript.jsonl")
         eventsURL = directoryURL.appendingPathComponent("events.jsonl")
         titleURL = directoryURL.appendingPathComponent("title.txt")
         titleVersionURL = directoryURL.appendingPathComponent("title-version.txt")
@@ -44,9 +50,12 @@ final class SessionLogger {
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: eventsURL.path, contents: nil)
         eventsHandle = try FileHandle(forWritingTo: eventsURL)
+        FileManager.default.createFile(atPath: phrasesURL.path, contents: nil)
+        phrasesHandle = try FileHandle(forWritingTo: phrasesURL)
         try mode.rawValue.write(to: modeURL, atomically: true, encoding: .utf8)
         updateTitle("音声セッション")
-        updateTranscript(english: "", japanese: "", summary: "")
+        writeTranscript(TranscriptSnapshot(english: "", japanese: "", summary: ""))
+        lastTranscriptWrite = startedAt
     }
 
     static func sessionsRootURL() throws -> URL {
@@ -61,7 +70,62 @@ final class SessionLogger {
             .appendingPathComponent("Sessions", isDirectory: true)
     }
 
-    func updateTranscript(english: String, japanese: String, summary: String) {
+    /// How often `transcript.md` is rewritten while results keep arriving.
+    static let transcriptInterval: TimeInterval = 10
+
+    /// Rewrites `transcript.md`, at most once per `transcriptInterval` unless forced.
+    ///
+    /// The file holds the whole meeting, so writing it on every recognition result
+    /// costs more the longer the meeting runs. Finalized phrases are kept safe by
+    /// `appendPhrase` instead, and this readable copy follows a few seconds behind.
+    /// The snapshot is only built when a write is due.
+    /// Returns whether the file was written.
+    @discardableResult
+    func updateTranscript(
+        force: Bool = false,
+        now: Date = Date(),
+        _ snapshot: () -> TranscriptSnapshot
+    ) -> Bool {
+        if !force,
+           let lastTranscriptWrite,
+           now.timeIntervalSince(lastTranscriptWrite) < Self.transcriptInterval {
+            isTranscriptBehind = true
+            return false
+        }
+        lastTranscriptWrite = now
+        isTranscriptBehind = false
+        writeTranscript(snapshot())
+        return true
+    }
+
+    /// Appends one finalized phrase to `transcript.jsonl`, one JSON object per line.
+    ///
+    /// `source` is set on a translated phrase and holds the text it was translated
+    /// from. `startSeconds` is where the phrase starts inside the recording.
+    func appendPhrase(
+        language: String,
+        text: String,
+        speaker: Speaker? = nil,
+        startSeconds: Double? = nil,
+        source: String? = nil
+    ) {
+        let phrase = TranscriptPhrase(
+            at: Date(),
+            language: language,
+            speaker: speaker?.rawValue,
+            start: startSeconds,
+            text: text,
+            source: source
+        )
+        guard let data = try? encoder.encode(phrase) else { return }
+        phrasesHandle?.write(data)
+        phrasesHandle?.write(Data([0x0A]))
+    }
+
+    private func writeTranscript(_ snapshot: TranscriptSnapshot) {
+        let english = snapshot.english
+        let japanese = snapshot.japanese
+        let summary = snapshot.summary
         let markdown = """
         # 文字起こしちゃん
 
@@ -135,11 +199,30 @@ final class SessionLogger {
         try? eventsHandle?.synchronize()
         try? eventsHandle?.close()
         eventsHandle = nil
+        try? phrasesHandle?.synchronize()
+        try? phrasesHandle?.close()
+        phrasesHandle = nil
     }
 
     deinit {
         close()
     }
+}
+
+/// What `transcript.md` shows at one moment.
+struct TranscriptSnapshot {
+    let english: String
+    let japanese: String
+    let summary: String
+}
+
+private struct TranscriptPhrase: Encodable {
+    let at: Date
+    let language: String
+    let speaker: String?
+    let start: Double?
+    let text: String
+    let source: String?
 }
 
 private struct LogEvent: Codable {

@@ -19,11 +19,37 @@ struct SessionLoggerSelfTest {
             rootURL: root,
             mode: .japanese
         )
-        logger.updateTranscript(
-            english: "Hello",
-            japanese: "こんにちは",
-            summary: "直近の挨拶について話しています。"
-        )
+        // The first write after the empty one made at start is held back, so a burst
+        // of recognition results does not rewrite the whole file each time.
+        let startedWriting = Date()
+        var snapshotsBuilt = 0
+        let snapshot = {
+            snapshotsBuilt += 1
+            return TranscriptSnapshot(
+                english: "Hello",
+                japanese: "こんにちは",
+                summary: "直近の挨拶について話しています。"
+            )
+        }
+        var written = 0
+        for _ in 0..<1_000 where logger.updateTranscript(now: startedWriting, snapshot) {
+            written += 1
+        }
+        guard written == 0, snapshotsBuilt == 0, logger.isTranscriptBehind else {
+            throw SelfTestError.invalidTranscriptThrottle
+        }
+        let later = startedWriting.addingTimeInterval(SessionLogger.transcriptInterval + 1)
+        guard logger.updateTranscript(now: later, snapshot),
+              !logger.updateTranscript(now: later.addingTimeInterval(1), snapshot),
+              logger.updateTranscript(force: true, now: later.addingTimeInterval(2), snapshot),
+              snapshotsBuilt == 2,
+              !logger.isTranscriptBehind else {
+            throw SelfTestError.invalidTranscriptThrottle
+        }
+        logger.appendRecognition(speaker: .others, text: "こんにちは", isFinal: true)
+        logger.appendPhrase(language: "ja", text: "こんにちは", speaker: .others, startSeconds: 1.5)
+        logger.appendPhrase(language: "en", text: "Hello")
+        logger.appendPhrase(language: "ja", text: "こんにちは", source: "Hello")
         logger.appendTranslation(source: "Hello", target: "こんにちは")
         logger.appendSummary("直近の挨拶について話しています。")
         logger.updateTitle(
@@ -59,20 +85,35 @@ struct SessionLoggerSelfTest {
             contentsOf: screenshotsURL.appendingPathComponent("index.jsonl"),
             encoding: .utf8
         )
-        let representativeIndex = try String(
-            contentsOf: screenshotsURL.appendingPathComponent("representatives.jsonl"),
-            encoding: .utf8
-        )
         let timeline = try String(
             contentsOf: screenshotsURL.appendingPathComponent("timeline.md"),
             encoding: .utf8
         )
-        guard screenshotIndex.split(separator: "\n").count == 4,
-              representativeIndex.split(separator: "\n").count == 3,
+        let savedImages = try FileManager.default.contentsOfDirectory(atPath: screenshotsURL.path)
+            .filter { $0.hasSuffix(".jpg") }
+        // Four frames were offered; the second one showed the same screen and is skipped.
+        guard screenshotIndex.split(separator: "\n").count == 3,
+              savedImages.count == 3,
               timeline.contains("00:00:00"),
-              timeline.contains("000003_0000002000ms.jpg"),
-              timeline.contains("000004_0000003000ms.jpg") else {
+              timeline.contains("000002_0000002000ms.jpg"),
+              timeline.contains("000003_0000003000ms.jpg") else {
             throw SelfTestError.invalidScreenshotLog
+        }
+
+        let phrasesURL = logger.directoryURL.appendingPathComponent("transcript.jsonl")
+        let phrases = try String(contentsOf: phrasesURL, encoding: .utf8)
+            .split(separator: "\n")
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        guard phrases.count == 3,
+              phrases[0]["language"] as? String == "ja",
+              phrases[0]["speaker"] as? String == "others",
+              phrases[0]["start"] as? Double == 1.5,
+              phrases[0]["text"] as? String == "こんにちは",
+              phrases[0]["at"] is String,
+              phrases[1]["language"] as? String == "en",
+              phrases[1]["speaker"] == nil,
+              phrases[2]["source"] as? String == "Hello" else {
+            throw SelfTestError.invalidPhraseLog
         }
 
         let transcriptURL = logger.directoryURL.appendingPathComponent("transcript.md")
@@ -132,11 +173,13 @@ struct SessionLoggerSelfTest {
             now: Date(timeIntervalSince1970: -60),
             rootURL: root
         )
-        olderLogger.updateTranscript(
-            english: "Older",
-            japanese: "古いセッションです。",
-            summary: "古い内容を説明しました。"
-        )
+        olderLogger.updateTranscript(force: true) {
+            TranscriptSnapshot(
+                english: "Older",
+                japanese: "古いセッションです。",
+                summary: "古い内容を説明しました。"
+            )
+        }
         olderLogger.updateTitle("古い内容の説明")
         olderLogger.close()
 
@@ -237,6 +280,8 @@ private enum SelfTestError: Error {
     case invalidWebMeetingCounterpart
     case missingLogFiles
     case invalidTranscript
+    case invalidTranscriptThrottle
+    case invalidPhraseLog
     case invalidEvents
     case invalidRecentWindow
     case invalidSummaryFormat

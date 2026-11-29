@@ -15,7 +15,7 @@ struct ScreenChangeStoreSelfTest {
         let store = try ScreenshotSessionStore(
             sessionDirectoryURL: root,
             folder: "screens/display-1",
-            policy: .changesOnly,
+            policy: .fullScreen,
             startedAt: startedAt
         )
         let blank = try makeImage()

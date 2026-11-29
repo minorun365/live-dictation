@@ -51,7 +51,7 @@ final class FullScreenCaptureManager {
                         stores[display.displayID] = try ScreenshotSessionStore(
                             sessionDirectoryURL: sessionDirectoryURL,
                             folder: "screens/display-\(stores.count + 1)",
-                            policy: .changesOnly,
+                            policy: .fullScreen,
                             startedAt: startedAt
                         )
                     }
