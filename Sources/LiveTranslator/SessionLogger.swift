@@ -122,6 +122,16 @@ final class SessionLogger {
         phrasesHandle?.write(Data([0x0A]))
     }
 
+    func appendPhrase(_ phrase: MeetingTranscript.Phrase) {
+        appendPhrase(
+            language: phrase.language,
+            text: phrase.text,
+            speaker: phrase.speaker,
+            startSeconds: phrase.startSeconds,
+            source: phrase.source
+        )
+    }
+
     private func writeTranscript(_ snapshot: TranscriptSnapshot) {
         let english = snapshot.english
         let japanese = snapshot.japanese

@@ -367,15 +367,13 @@ final class AppModel: NSObject, ObservableObject {
                 guard sessionRegistry.session(for: work.sessionID) === recordingSession else {
                     continue
                 }
-                guard work.revision == recordingSession.volatileRevision else { continue }
-                guard work.sourceText == recordingSession.volatileEnglish else { continue }
+                guard recordingSession.transcript.isCurrentVolatile(work.request) else { continue }
 
                 let response = try await translationSession.translate(work.sourceText)
                 guard !Task.isCancelled else { return }
-                guard work.revision == recordingSession.volatileRevision else { continue }
-                guard work.sourceText == recordingSession.volatileEnglish else { continue }
+                guard recordingSession.transcript.isCurrentVolatile(work.request) else { continue }
 
-                recordingSession.volatileJapanese = response.targetText
+                recordingSession.transcript.translatedVolatile(response.targetText)
                 updateSavedTranscript(for: recordingSession)
                 recordingSession.logger.appendTranslation(
                     source: work.sourceText,
@@ -383,10 +381,7 @@ final class AppModel: NSObject, ObservableObject {
                 )
 
                 if sessionRegistry.isActive(id: recordingSession.id) {
-                    japaneseText = joinJapanese(
-                        recordingSession.finalizedJapanese,
-                        recordingSession.volatileJapanese
-                    )
+                    japaneseText = recordingSession.transcript.japanese
                     statusMessage = "録音・翻訳中"
                 }
             }
@@ -421,19 +416,11 @@ final class AppModel: NSObject, ObservableObject {
             recordingSession.finalTranslationInProgress = false
             try Task.checkCancellation()
 
-            recordingSession.finalizedJapanese = joinJapanese(
-                recordingSession.finalizedJapanese,
-                response.targetText
-            )
-            recordingSession.sessionFinalizedJapanese = joinJapanese(
-                recordingSession.sessionFinalizedJapanese,
-                response.targetText
-            )
-            recordingSession.recentSummaryWindow.append(response.targetText)
             recordingSession.logger.appendPhrase(
-                language: "ja",
-                text: response.targetText,
-                source: finalWork.sourceText
+                recordingSession.transcript.translatedFinal(
+                    source: finalWork.sourceText,
+                    target: response.targetText
+                )
             )
             updateSavedTranscript(for: recordingSession)
             recordingSession.logger.appendTranslation(
@@ -441,10 +428,7 @@ final class AppModel: NSObject, ObservableObject {
                 target: response.targetText
             )
             if sessionRegistry.isActive(id: recordingSession.id) {
-                japaneseText = joinJapanese(
-                    recordingSession.finalizedJapanese,
-                    recordingSession.volatileJapanese
-                )
+                japaneseText = recordingSession.transcript.japanese
             }
         }
     }
@@ -776,32 +760,19 @@ final class AppModel: NSObject, ObservableObject {
             channel.resultsTask?.cancel()
         }
 
-        if recordingSession.mode.translatesEnglish,
-           !recordingSession.volatileEnglish.isEmpty {
-            let finalVolatileEnglish = recordingSession.volatileEnglish
-            commitFinalEnglish(finalVolatileEnglish, in: recordingSession)
-            recordingSession.volatileEnglish = ""
-            recordingSession.volatileJapanese = ""
-            enqueueTranslation(
-                sourceText: finalVolatileEnglish,
-                isFinal: true,
-                in: recordingSession
-            )
-        } else if recordingSession.mode.usesSpeakerTranscript {
-            commitPendingJapanese(in: recordingSession)
-        }
+        apply(recordingSession.transcript.commitPending(), in: recordingSession)
 
         if recordingSession.mode.translatesEnglish {
             await waitForFinalTranslations(in: recordingSession)
         }
         await refreshRecentSummary(for: recordingSession, force: true)
 
-        if !recordingSession.sessionFinalizedJapanese.isEmpty,
+        if !recordingSession.transcript.finalizedJapanese.isEmpty,
            activeSession == nil {
             statusMessage = "会議タイトルを作成中…"
         }
         let generatedTitle = await meetingTitle(
-            japanese: recordingSession.sessionFinalizedJapanese,
+            japanese: recordingSession.transcript.finalizedJapanese,
             timelineSummaries: recordingSession.sessionTitleSummaries,
             fallbackSummary: recordingSession.sessionSummaryText,
             logger: recordingSession.logger
@@ -809,7 +780,7 @@ final class AppModel: NSObject, ObservableObject {
         recordingSession.logger.updateTitle(
             generatedTitle.title,
             version: generatedTitle.isGenerated
-                || recordingSession.sessionFinalizedJapanese.count < 40
+                || recordingSession.transcript.finalizedJapanese.count < 40
                 ? SessionHistoryStore.currentTitleVersion
                 : nil
         )
@@ -824,16 +795,16 @@ final class AppModel: NSObject, ObservableObject {
         // Skipped once the next meeting is already recording: a banner then would only
         // appear on a shared screen.
         if !isRecording,
-           !recordingSession.sessionFinalizedJapanese.isEmpty
-            || !recordingSession.sessionFinalizedEnglish.isEmpty {
+           !recordingSession.transcript.finalizedJapanese.isEmpty
+            || !recordingSession.transcript.finalizedEnglish.isEmpty {
             TranscriptReadyNotice.post(
                 title: generatedTitle.title,
                 sessionDirectory: recordingSession.logger.directoryURL
             )
         }
         if activeSession == nil {
-            englishText = recordingSession.finalizedEnglish
-            japaneseText = sessionJapaneseText(for: recordingSession)
+            englishText = recordingSession.transcript.english
+            japaneseText = recordingSession.transcript.japanese
             summaryText = recordingSession.sessionSummaryText
             statusMessage = "停止しました。ログはMac内に保存済みです"
         }
@@ -1009,107 +980,44 @@ final class AppModel: NSObject, ObservableObject {
               !recordingSession.channels.isEmpty,
               !text.isEmpty else { return }
 
-        if recordingSession.mode.usesSpeakerTranscript {
-            handleJapaneseTranscription(
-                speaker: speaker ?? .me,
-                text: text,
-                startSeconds: startSeconds,
-                isFinal: isFinal,
-                in: recordingSession
-            )
-            return
-        }
-
-        if isFinal {
-            recordingSession.volatileEnglish = ""
-            recordingSession.volatileJapanese = ""
-            commitFinalEnglish(text, in: recordingSession)
-            enqueueTranslation(sourceText: text, isFinal: true, in: recordingSession)
-        } else {
-            recordingSession.volatileEnglish = text
-            recordingSession.volatileJapanese = ""
-            recordingSession.volatileRevision = UUID()
-            enqueueTranslation(sourceText: text, isFinal: false, in: recordingSession)
-        }
-
-        recordingSession.logger.appendRecognition(text: text, isFinal: isFinal)
-        updateSavedTranscript(for: recordingSession)
-        if sessionRegistry.isActive(id: recordingSession.id) {
-            englishText = joinEnglish(
-                recordingSession.finalizedEnglish,
-                recordingSession.volatileEnglish
-            )
-            japaneseText = recordingSession.finalizedJapanese
-        }
-    }
-
-    private func handleJapaneseTranscription(
-        speaker: Speaker,
-        text: String,
-        startSeconds: Double?,
-        isFinal: Bool,
-        in recordingSession: RecordingSession
-    ) {
-        // Without an observable speaker, the label is left off everywhere it would
-        // otherwise appear: the live view, the saved transcript, and the summary input.
-        let labelled = recordingSession.mode.separatesSpeakers
-        if isFinal {
-            recordingSession.speakerTranscript.commit(
-                speaker: speaker,
-                text: text,
-                startSeconds: startSeconds
-            )
-            recordingSession.recentSummaryWindow.append(
-                labelled ? "\(speaker.label)：\(text)" : text
-            )
-            recordingSession.logger.appendPhrase(
-                language: "ja",
-                text: text,
-                speaker: labelled ? speaker : nil,
-                startSeconds: startSeconds
-            )
-            // Only a commit changes the finalized text, so it is not rebuilt for
-            // every partial result.
-            recordingSession.sessionFinalizedJapanese =
-                recordingSession.speakerTranscript.finalizedText
-        } else {
-            recordingSession.speakerTranscript.setVolatile(speaker: speaker, text: text)
-        }
-
+        let update = recordingSession.transcript.recognized(
+            speaker: speaker,
+            text: text,
+            startSeconds: startSeconds,
+            isFinal: isFinal
+        )
+        apply(update, in: recordingSession)
         recordingSession.logger.appendRecognition(
-            speaker: labelled ? speaker : nil,
+            speaker: recordingSession.transcript.loggedSpeaker(speaker),
             text: text,
             isFinal: isFinal
         )
         updateSavedTranscript(for: recordingSession)
-        if sessionRegistry.isActive(id: recordingSession.id) {
-            japaneseText = recordingSession.speakerTranscript.displayText
+
+        guard sessionRegistry.isActive(id: recordingSession.id) else { return }
+        japaneseText = recordingSession.transcript.japanese
+        if recordingSession.mode.usesSpeakerTranscript {
             statusMessage = recordingStatusMessage(for: recordingSession.mode)
+        } else {
+            englishText = recordingSession.transcript.english
         }
     }
 
-    /// Phrases still being recognized when recording stops are kept rather than dropped.
-    private func commitPendingJapanese(in recordingSession: RecordingSession) {
-        let labelled = recordingSession.mode.separatesSpeakers
-        for speaker in Speaker.allCases {
-            let pending = recordingSession.speakerTranscript.takeVolatile(for: speaker)
-            guard !pending.isEmpty else { continue }
-            recordingSession.speakerTranscript.commit(
-                speaker: speaker,
-                text: pending,
-                startSeconds: nil
-            )
-            recordingSession.recentSummaryWindow.append(
-                labelled ? "\(speaker.label)：\(pending)" : pending
-            )
-            recordingSession.logger.appendPhrase(
-                language: "ja",
-                text: pending,
-                speaker: labelled ? speaker : nil
-            )
+    /// Does what a change to the transcript asks for: saves the confirmed phrases and
+    /// sends English on to be translated.
+    private func apply(
+        _ update: MeetingTranscript.Update,
+        in recordingSession: RecordingSession
+    ) {
+        for phrase in update.phrases {
+            recordingSession.logger.appendPhrase(phrase)
         }
-        recordingSession.sessionFinalizedJapanese =
-            recordingSession.speakerTranscript.finalizedText
+        guard let request = update.translation else { return }
+        let work = TranslationWork(sessionID: recordingSession.id, request: request)
+        if request.isFinal {
+            recordingSession.pendingFinalTranslations.append(work)
+        }
+        translationContinuation.yield(work)
     }
 
     private func handleRecognitionFailure(_ error: any Error, sessionID: UUID) {
@@ -1122,35 +1030,6 @@ final class AppModel: NSObject, ObservableObject {
             errorMessage = "音声認識エラー: \(error.localizedDescription)"
             statusMessage = "録音中（音声認識エラー）"
         }
-    }
-
-    private func commitFinalEnglish(_ text: String, in recordingSession: RecordingSession) {
-        recordingSession.finalizedEnglish = joinEnglish(
-            recordingSession.finalizedEnglish,
-            text
-        )
-        recordingSession.sessionFinalizedEnglish = joinEnglish(
-            recordingSession.sessionFinalizedEnglish,
-            text
-        )
-        recordingSession.logger.appendPhrase(language: "en", text: text)
-    }
-
-    private func enqueueTranslation(
-        sourceText: String,
-        isFinal: Bool,
-        in recordingSession: RecordingSession
-    ) {
-        let work = TranslationWork(
-            revision: recordingSession.volatileRevision,
-            sessionID: recordingSession.id,
-            sourceText: sourceText,
-            isFinal: isFinal
-        )
-        if isFinal {
-            recordingSession.pendingFinalTranslations.append(work)
-        }
-        translationContinuation.yield(work)
     }
 
     private func requestMicrophonePermission() async -> Bool {
@@ -1188,35 +1067,6 @@ final class AppModel: NSObject, ObservableObject {
         recordingSession.logger.close()
     }
 
-    private func joinEnglish(_ first: String, _ second: String) -> String {
-        if first.isEmpty { return second }
-        if second.isEmpty { return first }
-        return first + " " + second
-    }
-
-    private func joinJapanese(_ first: String, _ second: String) -> String {
-        if first.isEmpty { return second }
-        if second.isEmpty { return first }
-        return first + second
-    }
-
-    private func sessionEnglishText(for recordingSession: RecordingSession) -> String {
-        joinEnglish(
-            recordingSession.sessionFinalizedEnglish,
-            recordingSession.volatileEnglish
-        )
-    }
-
-    private func sessionJapaneseText(for recordingSession: RecordingSession) -> String {
-        if recordingSession.mode.usesSpeakerTranscript {
-            return recordingSession.speakerTranscript.displayText
-        }
-        return joinJapanese(
-            recordingSession.sessionFinalizedJapanese,
-            recordingSession.volatileJapanese
-        )
-    }
-
     /// `force` is for the moments the file must be complete: when recording stops.
     private func updateSavedTranscript(
         for recordingSession: RecordingSession,
@@ -1224,8 +1074,8 @@ final class AppModel: NSObject, ObservableObject {
     ) {
         recordingSession.logger.updateTranscript(force: force) {
             TranscriptSnapshot(
-                english: sessionEnglishText(for: recordingSession),
-                japanese: sessionJapaneseText(for: recordingSession),
+                english: recordingSession.transcript.english,
+                japanese: recordingSession.transcript.japanese,
                 summary: recordingSession.sessionSummaryText
             )
         }
@@ -1269,7 +1119,7 @@ final class AppModel: NSObject, ObservableObject {
             return
         }
 
-        let source = recordingSession.recentSummaryWindow.text()
+        let source = recordingSession.transcript.recentSummaryWindow.text()
         guard source.count >= (force ? 40 : minimumSummaryCharacters) else {
             if !recordingSession.lastSummarizedSource.isEmpty,
                source != recordingSession.lastSummarizedSource {
@@ -1796,20 +1646,12 @@ private final class RecordingSession {
     let recordingActivity = RecordingActivity()
 
     var summaryTask: Task<Void, Never>?
-    var speakerTranscript: SpeakerTranscript
-    var finalizedEnglish = ""
-    var volatileEnglish = ""
-    var finalizedJapanese = ""
-    var volatileJapanese = ""
-    var volatileRevision = UUID()
-    var sessionFinalizedEnglish = ""
-    var sessionFinalizedJapanese = ""
+    var transcript: MeetingTranscript
     var sessionSummaryText = ""
     var sessionTitleSummaries: [String] = []
     var lastTitleSummaryCapturedAt: Date?
     var pendingFinalTranslations: [TranslationWork] = []
     var finalTranslationInProgress = false
-    var recentSummaryWindow = RecentTranscriptWindow()
     var lastSummarizedSource = ""
 
     init(
@@ -1822,9 +1664,7 @@ private final class RecordingSession {
         self.mode = mode
         self.logger = logger
         self.channels = channels
-        var transcript = SpeakerTranscript()
-        transcript.labelsSpeakers = mode.separatesSpeakers
-        speakerTranscript = transcript
+        transcript = MeetingTranscript(mode: mode)
         lastTitleSummaryCapturedAt = Date()
     }
 }
@@ -1835,10 +1675,11 @@ private struct GeneratedMeetingTitle {
 }
 
 private struct TranslationWork: Sendable {
-    let revision: UUID
     let sessionID: UUID
-    let sourceText: String
-    let isFinal: Bool
+    let request: MeetingTranscript.TranslationRequest
+
+    var sourceText: String { request.sourceText }
+    var isFinal: Bool { request.isFinal }
 }
 
 private enum AppError: LocalizedError {
