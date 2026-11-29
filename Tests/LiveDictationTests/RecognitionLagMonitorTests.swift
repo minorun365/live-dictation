@@ -1,7 +1,12 @@
 import Foundation
+import Testing
+@testable import LiveDictation
 
-@main
-struct RecognitionLagMonitorSelfTest {
+struct RecognitionLagMonitorTests {
+    @Test func selfTest() throws {
+        try Self.main()
+    }
+
     static func main() throws {
         let start = Date(timeIntervalSinceReferenceDate: 1_000_000)
 

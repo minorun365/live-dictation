@@ -1,7 +1,12 @@
 import Foundation
+import Testing
+@testable import LiveDictation
 
-@main
-struct MeetingWindowSelectorSelfTest {
+struct MeetingWindowSelectorTests {
+    @Test func selfTest() {
+        Self.main()
+    }
+
     static func main() {
         func window(
             _ id: UInt32,
@@ -64,7 +69,7 @@ struct MeetingWindowSelectorSelfTest {
     static func check(_ condition: Bool, _ label: String) {
         if !condition {
             print("FAILED: \(label)")
-            exit(1)
+            Issue.record("self-test failed")
         }
     }
 }

@@ -1,7 +1,12 @@
 import Foundation
+import Testing
+@testable import LiveDictation
 
-@main
-struct CaptureExclusionSelfTest {
+struct CaptureExclusionTests {
+    @Test func selfTest() {
+        Self.main()
+    }
+
     static func main() {
         let excluded = [
             "com.1password.1password",
@@ -18,10 +23,10 @@ struct CaptureExclusionSelfTest {
             "",
         ]
         for id in excluded where !CaptureExclusion.isExcluded(bundleID: id) {
-            print("FAILED: should exclude \(id)"); exit(1)
+            print("FAILED: should exclude \(id)"); Issue.record("self-test failed")
         }
         for id in kept where CaptureExclusion.isExcluded(bundleID: id) {
-            print("FAILED: should keep \(id)"); exit(1)
+            print("FAILED: should keep \(id)"); Issue.record("self-test failed")
         }
         print("CaptureExclusionSelfTest passed")
     }

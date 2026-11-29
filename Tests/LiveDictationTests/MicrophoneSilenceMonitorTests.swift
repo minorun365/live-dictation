@@ -1,7 +1,12 @@
 import Foundation
+import Testing
+@testable import LiveDictation
 
-@main
-struct MicrophoneSilenceMonitorSelfTest {
+struct MicrophoneSilenceMonitorTests {
+    @Test func selfTest() throws {
+        try Self.main()
+    }
+
     static func main() throws {
         let start = Date(timeIntervalSinceReferenceDate: 1_000_000)
         func at(_ seconds: TimeInterval) -> Date { start.addingTimeInterval(seconds) }

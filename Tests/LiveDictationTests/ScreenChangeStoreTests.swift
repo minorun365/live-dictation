@@ -1,11 +1,16 @@
 import CoreGraphics
 import Foundation
+import Testing
+@testable import LiveDictation
 
 /// The full-screen stream writes a frame only when the screen changed: a new line of
 /// text counts, a one-pixel caret does not, and a still screen still gets a frame
 /// once a minute.
-@main
-struct ScreenChangeStoreSelfTest {
+struct ScreenChangeStoreTests {
+    @Test func selfTest() async throws {
+        try await Self.main()
+    }
+
     static func main() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("screen-change-store-\(UUID().uuidString)")
@@ -65,7 +70,7 @@ struct ScreenChangeStoreSelfTest {
     private static func check(_ condition: Bool, _ label: String) {
         if !condition {
             print("FAILED: \(label)")
-            exit(1)
+            Issue.record("self-test failed")
         }
     }
 }

@@ -1,7 +1,12 @@
 import Foundation
+import Testing
+@testable import LiveDictation
 
-@main
-struct InPersonScheduleSelfTest {
+struct InPersonScheduleTests {
+    @Test func selfTest() throws {
+        try Self.main()
+    }
+
     static func main() throws {
         let json = """
         {"fetchedAt":"2026-09-28T16:00:00+09:00","meetings":[

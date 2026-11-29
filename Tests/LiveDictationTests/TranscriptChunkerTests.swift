@@ -1,7 +1,12 @@
 import Foundation
+import Testing
+@testable import LiveDictation
 
-@main
-struct TranscriptChunkerSelfTest {
+struct TranscriptChunkerTests {
+    @Test func selfTest() {
+        Self.main()
+    }
+
     static func main() {
         // 空文字は空の配列
         expect(TranscriptChunker.chunks(of: "").isEmpty, "空文字はチャンクなし")
@@ -58,7 +63,7 @@ struct TranscriptChunkerSelfTest {
 
     private static func expect(_ condition: Bool, _ message: String) {
         if !condition {
-            fatalError("失敗: \(message)")
+            Issue.record("失敗: \(message)")
         }
     }
 }

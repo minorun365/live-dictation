@@ -1,7 +1,12 @@
 import Foundation
+import Testing
+@testable import LiveDictation
 
-@main
-struct TerminationGateSelfTest {
+struct TerminationGateTests {
+    @Test func selfTest() async {
+        await Self.main()
+    }
+
     @MainActor
     static func main() async {
         // 録音も停止処理もなければ、すぐ終了してよい
@@ -69,7 +74,7 @@ struct TerminationGateSelfTest {
 
     private static func expect(_ condition: Bool, _ message: String) {
         if !condition {
-            fatalError("失敗: \(message)")
+            Issue.record("失敗: \(message)")
         }
     }
 }

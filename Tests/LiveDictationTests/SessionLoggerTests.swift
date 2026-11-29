@@ -1,5 +1,7 @@
 import CoreGraphics
 import Foundation
+import Testing
+@testable import LiveDictation
 
 private final class FakeRecordingSession {
     let name: String
@@ -7,8 +9,11 @@ private final class FakeRecordingSession {
     init(name: String) { self.name = name }
 }
 
-@main
-struct SessionLoggerSelfTest {
+struct SessionLoggerTests {
+    @Test func selfTest() async throws {
+        try await Self.main()
+    }
+
     static func main() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

@@ -1,7 +1,12 @@
 import Foundation
+import Testing
+@testable import LiveDictation
 
-@main
-struct RecordingNoticeSelfTest {
+struct RecordingNoticeTests {
+    @Test func selfTest() throws {
+        try Self.main()
+    }
+
     static func main() throws {
         let suite = "RecordingNoticeSelfTest-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
