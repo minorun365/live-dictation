@@ -76,6 +76,9 @@ final class AppModel: NSObject, ObservableObject {
     /// `pendingFinalTranslations`, so nothing confirmed is lost between loops.
     private var translationContinuation: AsyncStream<TranslationWork>.Continuation?
     private var translationLoopID: UUID?
+    /// Set by the self-test entry point: recognize this file instead of the live capture.
+    private var selfTestAudioURL: URL?
+    private var selfTestFeedTask: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -89,21 +92,55 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     /// 実機確認用の入口。環境変数 LIVE_DICTATION_SELF_TEST_SECONDS に秒数を入れて起動すると、
-    /// Web 会議・日本語のモードで録音を始め、その秒数で止めて保存を待ってから終了する。
-    /// メニューを押せない環境（リモートからの確認や CI の手前の通し確認）で、録音の開始から
-    /// 停止までを1回通すために使う。値が無いか正の数でなければ何もしない。
+    /// 録音を始め、その秒数で止めて保存を待ってから終了する。メニューを押せない環境
+    /// （リモートからの確認や CI の手前の通し確認）で、録音の開始から停止までを1回通すために使う。
+    /// 値が無いか正の数でなければ何もしない。
+    ///
+    /// - LIVE_DICTATION_SELF_TEST_MODE：モードの rawValue（既定は Web 会議・日本語）
+    /// - LIVE_DICTATION_SELF_TEST_AUDIO：音声ファイルのパス。指定すると会議の音の代わりに
+    ///   このファイルを認識へ流す。スピーカーから音を出さずに、話し声のある会議を通せる
+    /// - LIVE_DICTATION_SELF_TEST_CLOSE_WINDOW=1：録音の前にウィンドウを閉じ、
+    ///   翻訳がウィンドウなしで動くかを確かめる。=mid なら録音を始めて15秒後に閉じ、
+    ///   ウィンドウの翻訳から裏の翻訳への引き継ぎを確かめる
     private func startSelfTestIfRequested() {
-        guard let raw = ProcessInfo.processInfo.environment["LIVE_DICTATION_SELF_TEST_SECONDS"],
+        let environment = ProcessInfo.processInfo.environment
+        guard let raw = environment["LIVE_DICTATION_SELF_TEST_SECONDS"],
               let seconds = Double(raw), seconds > 0 else { return }
+        let mode = environment["LIVE_DICTATION_SELF_TEST_MODE"]
+            .flatMap(TranscriptionMode.init(rawValue:)) ?? .japanese
+        selfTestAudioURL = environment["LIVE_DICTATION_SELF_TEST_AUDIO"]
+            .map { URL(fileURLWithPath: $0) }
+        let closeWindow = environment["LIVE_DICTATION_SELF_TEST_CLOSE_WINDOW"] == "1"
+        let closeWindowMidway = environment["LIVE_DICTATION_SELF_TEST_CLOSE_WINDOW"] == "mid"
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.startRecording(mode: .japanese)
+            if closeWindow {
+                // The window opens at launch; give it a moment to appear, then close it.
+                try? await Task.sleep(for: .seconds(2))
+                for window in NSApp.windows where window.canBecomeMain {
+                    window.close()
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            await self.startRecording(mode: mode)
             guard self.isRecording else {
                 NSLog("LiveDictation self-test: recording did not start: \(self.errorMessage ?? "unknown")")
                 NSApplication.shared.terminate(nil)
                 return
             }
-            try? await Task.sleep(for: .seconds(seconds))
+            if closeWindowMidway {
+                try? await Task.sleep(for: .seconds(15))
+                for window in NSApp.windows where window.canBecomeMain {
+                    window.close()
+                }
+                self.activeSession?.logger.appendEvent(
+                    type: "self_test_window_closed",
+                    payload: ["window_open": String(LiveDictationApp.mainWindowIsOpen)]
+                )
+                try? await Task.sleep(for: .seconds(max(seconds - 15, 0)))
+            } else {
+                try? await Task.sleep(for: .seconds(seconds))
+            }
             await self.stopRecording()
             NSLog("LiveDictation self-test: finished after \(seconds)s")
             NSApplication.shared.terminate(nil)
@@ -690,9 +727,31 @@ final class AppModel: NSObject, ObservableObject {
                     "speaker_labels": String(newChannels.count > 1)
                 ]
             )
+            if recordingMode.translatesEnglish {
+                // Where the Japanese comes from: the loop that runs without the window,
+                // the window's own loop, or neither yet (the window is opening to
+                // download the model).
+                logger.appendEvent(
+                    type: "translation_path",
+                    payload: [
+                        "runs_in": backgroundTranslationTask != nil ? "background"
+                            : windowTranslationIsRunning ? "window" : "pending",
+                        "window_open": String(LiveDictationApp.mainWindowIsOpen)
+                    ]
+                )
+            }
 
             guard let routing = routing(for: newChannels, logger: logger) else {
                 throw AppError.audioFormatUnavailable
+            }
+            if let selfTestAudioURL {
+                startSelfTestFeed(
+                    selfTestAudioURL,
+                    routing: routing,
+                    analyzerFormat: analyzerFormat,
+                    session: recordingSession
+                )
+                return
             }
             try await meetingAudioCaptureManager.start(
                 analyzerFormat: analyzerFormat,
@@ -760,6 +819,36 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
+    /// Feeds the self-test's audio file to the recognizer that hears the other side.
+    private func startSelfTestFeed(
+        _ url: URL,
+        routing: MeetingAudioCaptureManager.Routing,
+        analyzerFormat: AVAudioFormat,
+        session recordingSession: RecordingSession
+    ) {
+        let destination: MeetingAudioCaptureManager.Destination = switch routing {
+        case .separated(_, let systemAudio): systemAudio
+        case .mixed(let single): single
+        }
+        recordingSession.logger.appendEvent(
+            type: "self_test_audio_started",
+            payload: ["file": url.lastPathComponent]
+        )
+        selfTestFeedTask = Task.detached {
+            do {
+                try await SelfTestAudioFeeder.feed(
+                    url: url,
+                    to: destination.continuation,
+                    analyzerFormat: analyzerFormat,
+                    recordingTo: destination.audioURL
+                )
+                NSLog("LiveDictation self-test: audio file fed to the end")
+            } catch {
+                NSLog("LiveDictation self-test: audio feed failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// Ends a hand-started recording after `manualRecordingLimit`. Recordings the
     /// detector started are left alone: the meeting app releasing the microphone already
     /// ends those.
@@ -798,6 +887,8 @@ final class AppModel: NSObject, ObservableObject {
         manualLimitTask = nil
         recordingSession.summaryTask?.cancel()
         recordingSession.summaryTask = nil
+        selfTestFeedTask?.cancel()
+        selfTestFeedTask = nil
         await meetingAudioCaptureManager.stop()
         for channel in recordingSession.channels {
             channel.continuation.finish()
