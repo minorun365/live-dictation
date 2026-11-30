@@ -18,7 +18,7 @@ let package = Package(
         .executableTarget(
             name: "LiveDictation",
             dependencies: ["ObjCExceptionCatcher"],
-            path: "Sources/LiveTranslator"
+            path: "Sources/LiveDictation"
         ),
         .testTarget(
             name: "LiveDictationTests",
