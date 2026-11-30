@@ -62,6 +62,11 @@ final class MeetingAudioCaptureManager: NSObject, @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var stream: SCStream?
+    private let tapSource = ProcessTapAudioSource()
+    private let microphoneSource = MicrophoneCaptureSource()
+    /// Which path delivers the sound: Core Audio directly, or screen capture as the
+    /// fallback when the tap cannot be created.
+    private(set) var backend = "none"
     private var microphoneConverter: AVAudioConverter?
     private var microphoneSourceFormat: AVAudioFormat?
     private var systemConverter: AVAudioConverter?
@@ -125,9 +130,11 @@ final class MeetingAudioCaptureManager: NSObject, @unchecked Sendable {
             throw error
         }
 
-        // キャプチャはメインディスプレイに紐づくので、画面が省電力で消えると
-        // マイクごと停止する。録音している間だけ画面を起こしておく。
-        displaySleepBlocker.begin(reason: "LiveDictation is capturing audio")
+        // 画面収録で音を取るときだけ、キャプチャがメインディスプレイに紐づくので、
+        // 画面が省電力で消えるとマイクごと停止する。その間だけ画面を起こしておく。
+        if backend == Self.screenCaptureBackend {
+            displaySleepBlocker.begin(reason: "LiveDictation is capturing audio")
+        }
         startEngineConfigurationObserver()
         startWatchdog()
         startWakeObservers()
@@ -350,7 +357,68 @@ final class MeetingAudioCaptureManager: NSObject, @unchecked Sendable {
         }
     }
 
+    private static let directBackend = "core_audio"
+    private static let screenCaptureBackend = "screen_capture"
+    /// `defaults write com.minorun365.LiveDictation AudioCaptureBackend screen_capture`
+    /// goes back to the screen-capture path.
+    private static var prefersScreenCapture: Bool {
+        UserDefaults.standard.string(forKey: "AudioCaptureBackend") == screenCaptureBackend
+    }
+
+    /// Starts the sources: Core Audio directly, falling back to screen capture.
     private func startCapture() async throws {
+        if !Self.prefersScreenCapture {
+            do {
+                try await startDirectCapture()
+                backend = Self.directBackend
+                fallbackReason = nil
+                return
+            } catch {
+                stopDirectCapture()
+                fallbackReason = error.localizedDescription
+            }
+        }
+        try await startScreenCapture()
+        backend = Self.screenCaptureBackend
+    }
+
+    /// Why the last start fell back to screen capture, for the session log.
+    private(set) var fallbackReason: String?
+
+    /// Waits a few seconds for the first sound. A Mac always delivers buffers from the
+    /// tap, silent or not, so none at all means it is not working.
+    private func startDirectCapture() async throws {
+        try await tapSource.start(queue: audioQueue, firstBufferTimeout: .seconds(3)) { [weak self] buffer in
+            self?.consumeSystemAudio(buffer)
+        }
+        try microphoneSource.start(queue: audioQueue) { [weak self] sampleBuffer in
+            self?.consume(sampleBuffer, type: .microphone)
+        }
+    }
+
+    private func stopDirectCapture() {
+        tapSource.stop()
+        microphoneSource.stop()
+    }
+
+    /// Stops whichever sources are running.
+    private func stopSources() async {
+        if let previous = stream {
+            try? await previous.stopCapture()
+            stream = nil
+        }
+        stopDirectCapture()
+    }
+
+    private func consumeSystemAudio(_ buffer: AVAudioPCMBuffer) {
+        guard buffer.frameLength > 0,
+              let converted = copyAndConvert(buffer, type: .audio, to: Self.monoFormat) else { return }
+        systemAudioPlayer.scheduleBuffer(converted)
+        noteSampleArrived()
+        reportSourceReadyIfNeeded(type: .audio)
+    }
+
+    private func startScreenCapture() async throws {
         let content = try await SCShareableContent.current
         let mainDisplayID = CGMainDisplayID()
         guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) else {
@@ -400,10 +468,7 @@ final class MeetingAudioCaptureManager: NSObject, @unchecked Sendable {
             if Task.isCancelled { return }
             if stateLock.withLock({ isTearingDown }) { return }
 
-            if let previous = stream {
-                try? await previous.stopCapture()
-                stream = nil
-            }
+            await stopSources()
             // 張り直したソースが実際に音を届け始めたことを、ログで追えるようにする。
             reportedMicrophoneReady = false
             reportedSystemAudioReady = false
@@ -565,10 +630,7 @@ final class MeetingAudioCaptureManager: NSObject, @unchecked Sendable {
             silenceRestartTask = Task { [weak self] in
                 guard let self else { return }
                 defer { self.stateLock.withLock { self.silenceRestartTask = nil } }
-                if let previous = self.stream {
-                    try? await previous.stopCapture()
-                    self.stream = nil
-                }
+                await self.stopSources()
                 if self.stateLock.withLock({ self.isTearingDown }) { return }
                 self.reportedMicrophoneReady = false
                 do {
@@ -667,10 +729,8 @@ final class MeetingAudioCaptureManager: NSObject, @unchecked Sendable {
         removeWakeObservers()
         displaySleepBlocker.end()
 
-        if let stream {
-            try? await stream.stopCapture()
-        }
-        stream = nil
+        await stopSources()
+        backend = "none"
 
         audioQueue.sync {
             microphonePlayer.stop()

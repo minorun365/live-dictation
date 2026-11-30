@@ -26,6 +26,8 @@
 	<string>26.4</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>会議の相手の声を文字起こしするため、Macで再生している音を取り込みます。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>会議や講義の音声を文字起こししてMac内に保存するためにマイクを使用します。</string>
 	<key>NSScreenCaptureUsageDescription</key>

@@ -798,7 +798,11 @@ final class AppModel: NSObject, ObservableObject {
             }
             logger.appendEvent(
                 type: "meeting_audio_capture_started",
-                payload: ["sources": "microphone,system_audio"]
+                payload: [
+                    "sources": "microphone,system_audio",
+                    "backend": meetingAudioCaptureManager.backend,
+                    "fallback_reason": meetingAudioCaptureManager.fallbackReason ?? ""
+                ]
             )
             checkMicrophone(for: recordingSession, mode: recordingMode)
         } catch {
@@ -1426,7 +1430,7 @@ final class AppModel: NSObject, ObservableObject {
             let response = try await session.respond(
                 to: meetingTopicPrompt(for: condensedSource),
                 schema: try meetingTopicSchema(),
-                options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 80)
+                options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 80)
             )
             let topic = try response.content.value(String.self, forProperty: "topic")
             if let title = MeetingTitleFormatter.format(topic: topic) {

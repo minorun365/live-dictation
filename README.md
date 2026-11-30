@@ -13,7 +13,7 @@ macOS 26.4以降のApple Silicon Macが必要です。要約にApple Intelligenc
 1. [Releases](https://github.com/minorun365/live-dictation/releases/latest)から`live-dictation-v1.7.0-macos-arm64.zip`をダウンロードします。
 2. ZIPを展開し、`文字起こしちゃん.app`を「アプリケーション」フォルダに移動します。
 3. 一度起動したあと、macOSの「システム設定」→「プライバシーとセキュリティ」→「このまま開く」を選びます。
-4. 起動後、マイクと画面収録の利用を許可します。再起動を求められたら、アプリを開き直します。
+4. 起動後、マイク・画面収録・システムオーディオ録音の利用を許可します。再起動を求められたら、アプリを開き直します。
 
 この配布版はAppleの公証を受けていないため、初回のみ手順3が必要です（[Appleの案内](https://support.apple.com/ja-jp/102445)）。GitHubの「Code」からダウンロードできるZIPはソースコードで、アプリ本体ではありません。
 
