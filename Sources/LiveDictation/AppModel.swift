@@ -44,10 +44,17 @@ final class AppModel: NSObject, ObservableObject {
     /// this long, so cutting it here is the safe side to err on.
     private let manualRecordingLimit: TimeInterval = 3 * 60 * 60
     private var manualLimitTask: Task<Void, Never>?
-    /// Bumped whenever a recording needs the main window on screen. Translation runs
-    /// inside the window's `translationTask`, so an English recording started while
-    /// the window is closed would otherwise save no Japanese at all.
+    /// Bumped when an English recording needs the main window on screen. Once the
+    /// English-to-Japanese model is on this Mac, translation runs without the window;
+    /// only its first download has to go through the window's `translationTask`, which
+    /// is the one place macOS offers to fetch it.
     @Published private(set) var mainWindowRequest = 0
+    /// The translation loop that runs without the window, on an installed model.
+    private var backgroundTranslationTask: Task<Void, Never>?
+    /// Whether the window's `translationTask` is consuming the translation stream.
+    private var windowTranslationIsRunning = false
+    private static let translationSource = Locale.Language(identifier: "en")
+    private static let translationTarget = Locale.Language(identifier: "ja")
     private var titleUpgradeTask: Task<Void, Never>?
     private let sessionRegistry = SessionRegistry<UUID, RecordingSession>()
 
@@ -62,15 +69,15 @@ final class AppModel: NSObject, ObservableObject {
     private let screenshotCaptureManager = ScreenshotCaptureManager()
     private let fullScreenCaptureManager = FullScreenCaptureManager()
 
-    private let translationStream: AsyncStream<TranslationWork>
-    private let translationContinuation: AsyncStream<TranslationWork>.Continuation
+    /// The running translation loop's inbox, or nil when no loop runs. Each loop makes
+    /// its own stream: cancelling the task that reads an `AsyncStream` terminates the
+    /// stream for good, so a stream shared across loops went dead the first time the
+    /// window closed. Confirmed final phrases also wait in each session's
+    /// `pendingFinalTranslations`, so nothing confirmed is lost between loops.
+    private var translationContinuation: AsyncStream<TranslationWork>.Continuation?
+    private var translationLoopID: UUID?
 
     override init() {
-        var continuation: AsyncStream<TranslationWork>.Continuation!
-        translationStream = AsyncStream(bufferingPolicy: .bufferingNewest(1)) {
-            continuation = $0
-        }
-        translationContinuation = continuation
         super.init()
         reloadSessionHistory()
         scheduleTitleUpgrades()
@@ -325,7 +332,64 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    func runTranslationLoop(with translationSession: TranslationSession) async {
+    /// Called from the window's `translationTask`. The translation stream has a single
+    /// reader, so the window leaves it to the background loop when that one is running,
+    /// and hands it over to the background loop when the window closes.
+    func runWindowTranslation(with translationSession: TranslationSession) async {
+        guard backgroundTranslationTask == nil else { return }
+        windowTranslationIsRunning = true
+        await runTranslationLoop(with: translationSession)
+        windowTranslationIsRunning = false
+        await startBackgroundTranslationIfInstalled()
+    }
+
+    /// Starts translating without the window when the model is already installed.
+    /// `TranslationSession(installedSource:target:)` cannot download, so a Mac that has
+    /// never translated English still needs the window once.
+    private func startBackgroundTranslationIfInstalled() async {
+        guard backgroundTranslationTask == nil, !windowTranslationIsRunning else { return }
+        let status = await LanguageAvailability().status(
+            from: Self.translationSource,
+            to: Self.translationTarget
+        )
+        guard status == .installed,
+              backgroundTranslationTask == nil,
+              !windowTranslationIsRunning else { return }
+        let translationSession = TranslationSession(
+            installedSource: Self.translationSource,
+            target: Self.translationTarget
+        )
+        backgroundTranslationTask = Task { @MainActor [weak self] in
+            await self?.runTranslationLoop(with: translationSession)
+            self?.backgroundTranslationTask = nil
+        }
+    }
+
+    private func runTranslationLoop(with translationSession: TranslationSession) async {
+        let loopID = UUID()
+        let (translationStream, continuation) = AsyncStream.makeStream(
+            of: TranslationWork.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        translationContinuation?.finish()
+        translationContinuation = continuation
+        translationLoopID = loopID
+        defer {
+            if translationLoopID == loopID {
+                translationContinuation = nil
+                translationLoopID = nil
+            }
+        }
+        // Phrases confirmed while no loop was running are translated first.
+        if let waiting = sessionRegistry.allSessions.first(where: {
+            !$0.pendingFinalTranslations.isEmpty
+        }) {
+            continuation.yield(TranslationWork(
+                sessionID: waiting.id,
+                request: waiting.pendingFinalTranslations[0].request
+            ))
+        }
+
         var isPrepared = false
         var processingSession: RecordingSession?
         do {
@@ -469,7 +533,10 @@ final class AppModel: NSObject, ObservableObject {
         showCurrentSession()
         let recordingMode = mode ?? selectedMode
         if recordingMode.translatesEnglish {
-            mainWindowRequest += 1
+            await startBackgroundTranslationIfInstalled()
+            if backgroundTranslationTask == nil, !windowTranslationIsRunning {
+                mainWindowRequest += 1
+            }
         }
         titleUpgradeTask?.cancel()
         titleUpgradeTask = nil
@@ -1022,7 +1089,7 @@ final class AppModel: NSObject, ObservableObject {
         if request.isFinal {
             recordingSession.pendingFinalTranslations.append(work)
         }
-        translationContinuation.yield(work)
+        translationContinuation?.yield(work)
     }
 
     private func handleRecognitionFailure(_ error: any Error, sessionID: UUID) {

@@ -19,8 +19,10 @@ struct ContentView: View {
 
             mainContent
         }
+        // Translation runs in the model once the model is installed; the window is
+        // where macOS can download it the first time.
         .translationTask(translationConfiguration) { session in
-            await model.runTranslationLoop(with: session)
+            await model.runWindowTranslation(with: session)
         }
         // Closing the window no longer stops the recording. A meeting can run long after
         // the window is out of the way, and the app stays alive in the menu bar, so
