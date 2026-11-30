@@ -33,33 +33,21 @@ final class AppModel: NSObject, ObservableObject {
     private let meetingDetector = MeetingDetector()
     /// Reminds before meetings held in a room, which the detector cannot see.
     private var inPersonReminder: InPersonReminder?
-    /// Whether the detector started the current recording. A recording started by hand
-    /// stays running even after the meeting app releases the microphone.
-    private var startedByDetector = false
+    /// Phase, owner and follow-up of the recording, as one table. `isRecording` mirrors
+    /// it for the views.
+    private var lifecycle = RecordingLifecycle() {
+        didSet { isRecording = lifecycle.isRecording }
+    }
     /// A recording started by hand has no meeting app to end it, so it runs until
     /// someone notices — filling the disk and, in the screen-capturing modes, leaving
     /// the screen-recording indicator lit through whatever comes next. No meeting runs
     /// this long, so cutting it here is the safe side to err on.
     private let manualRecordingLimit: TimeInterval = 3 * 60 * 60
     private var manualLimitTask: Task<Void, Never>?
-    private var isStoppingCapture = false
-    private var deferredDetectorStart = false
     /// Bumped whenever a recording needs the main window on screen. Translation runs
     /// inside the window's `translationTask`, so an English recording started while
     /// the window is closed would otherwise save no Japanese at all.
     @Published private(set) var mainWindowRequest = 0
-    /// Set while a recording is being closed only to reopen in another mode.
-    private var pendingRestart: PendingRestart?
-
-    private struct PendingRestart {
-        let mode: TranscriptionMode
-        /// The mode to go back to if the new one cannot start, so a failed switch
-        /// does not leave the rest of the meeting unrecorded.
-        let fallback: TranscriptionMode
-        let byDetector: Bool
-    }
-    /// 終了を待っている間は、会議検知などから新しい録音を始めない。
-    private var isTerminating = false
     private var titleUpgradeTask: Task<Void, Never>?
     private let sessionRegistry = SessionRegistry<UUID, RecordingSession>()
 
@@ -136,18 +124,16 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     private var hasPendingRecordingWork: Bool {
-        isRecording || isStoppingCapture || !sessionRegistry.allSessions.isEmpty
+        lifecycle.isRecording || lifecycle.isStopping || !sessionRegistry.allSessions.isEmpty
     }
 
     /// 録音中なら止め、停止処理の途中のセッションも含めて保存し終わるまで待つ。
     private func prepareForTermination() async {
-        isTerminating = true
-        deferredDetectorStart = false
-        pendingRestart = nil
+        lifecycle.beginTermination()
         statusMessage = "録音を保存してから終了します…"
         while hasPendingRecordingWork {
-            if isRecording {
-                startedByDetector = false
+            if lifecycle.isRecording {
+                lifecycle.releaseToManual()
                 await stopRecording()
             }
             try? await Task.sleep(for: .milliseconds(100))
@@ -192,7 +178,7 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     func selectMode(_ mode: TranscriptionMode) {
-        guard !isRecording else { return }
+        guard !lifecycle.isRecording else { return }
         selectedMode = mode
         showCurrentSession()
         statusMessage = idleStatusMessage(for: mode)
@@ -214,8 +200,8 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     func toggleRecording() async {
-        if isRecording {
-            startedByDetector = false
+        if lifecycle.isRecording {
+            lifecycle.releaseToManual()
             await stopRecording()
         } else {
             await startRecording()
@@ -226,7 +212,7 @@ final class AppModel: NSObject, ObservableObject {
     /// window. The mode applies to this recording only: leaving `selectedMode` alone
     /// keeps the next meeting the detector picks up on the speaker-aware Japanese path.
     func startInPersonRecording() async {
-        guard !isRecording else { return }
+        guard !lifecycle.isRecording else { return }
         await startRecording(mode: .inPerson)
     }
 
@@ -234,7 +220,7 @@ final class AppModel: NSObject, ObservableObject {
     /// this recording only; the window's picker, and so the mode the detector uses
     /// for the next meeting, is left alone.
     func startRecording(as mode: TranscriptionMode) async {
-        guard !isRecording else { return }
+        guard !lifecycle.isRecording else { return }
         await startRecording(mode: mode)
     }
 
@@ -244,7 +230,7 @@ final class AppModel: NSObject, ObservableObject {
     /// what was recorded so far stays behind as its own short session. Whether the
     /// meeting app ends the recording carries over to the new one.
     func switchToEnglish() async {
-        guard isRecording, !isStoppingCapture,
+        guard lifecycle.isRecording,
               let session = activeSession,
               !session.mode.translatesEnglish else { return }
         // A recording made in a room stays one: the in-person English mode keeps the
@@ -252,17 +238,13 @@ final class AppModel: NSObject, ObservableObject {
         let english: TranscriptionMode = session.mode.capturesScreen
             ? .englishTranslation
             : .inPersonEnglish
+        guard lifecycle.requestRestart(to: english, from: session.mode) else { return }
         session.logger.appendEvent(
             type: "mode_switch_requested",
             payload: [
                 "from": session.mode.rawValue,
                 "to": english.rawValue
             ]
-        )
-        pendingRestart = PendingRestart(
-            mode: english,
-            fallback: session.mode,
-            byDetector: startedByDetector
         )
         await stopRecording()
     }
@@ -273,9 +255,10 @@ final class AppModel: NSObject, ObservableObject {
     /// rest in the matching web-meeting mode, with speaker labels and the screen. The
     /// new recording belongs to the detector, so it ends when the meeting app lets go.
     private func switchToWebMeetingIfInPerson() async {
-        guard isRecording, !isStoppingCapture, pendingRestart == nil,
+        guard lifecycle.isRecording,
               let session = activeSession,
-              let web = session.mode.webMeetingCounterpart else { return }
+              let web = session.mode.webMeetingCounterpart,
+              lifecycle.requestRestart(to: web, from: session.mode, owner: .detector) else { return }
         session.logger.appendEvent(
             type: "mode_switch_requested",
             payload: [
@@ -285,46 +268,30 @@ final class AppModel: NSObject, ObservableObject {
             ]
         )
         WebMeetingSwitchNotice.post(to: web)
-        pendingRestart = PendingRestart(
-            mode: web,
-            fallback: session.mode,
-            byDetector: true
-        )
         await stopRecording()
     }
 
     /// Starts the recording the detector asked for, in the mode picked in the window.
     private func startDetectorRecording() async {
-        startedByDetector = true
-        await startRecording()
-        // startRecording reports its own failures; only keep the flag if it worked,
-        // so a failed start cannot stop a later recording made by hand.
-        if !isRecording {
-            startedByDetector = false
-        }
+        await startRecording(owner: .detector)
     }
 
     /// Reopens the recording `switchToEnglish` just closed. Called from
     /// `stopRecording` as soon as the capture is released, before the old session is
     /// finalized, so the gap in the audio stays as short as the stop itself.
-    private func restartAfterSwitch(_ restart: PendingRestart) async {
+    private func restartAfterSwitch(_ restart: RecordingLifecycle.Restart) async {
         // The meeting ended while the old recording was closing: the detector has
         // already reported idle and will not report it again, so a new recording
         // would have nothing to end it.
-        if restart.byDetector, meetingDetector.state == .idle {
-            startedByDetector = false
+        if restart.owner == .detector, meetingDetector.state == .idle {
             return
         }
-        startedByDetector = restart.byDetector
-        await startRecording(mode: restart.mode)
-        if !isRecording {
-            await startRecording(mode: restart.fallback)
-            if isRecording {
+        await startRecording(mode: restart.mode, owner: restart.owner)
+        if !lifecycle.isRecording {
+            await startRecording(mode: restart.fallback, owner: restart.owner)
+            if lifecycle.isRecording {
                 errorMessage = "\(restart.mode.label)へ切り替えられなかったため、\(restart.fallback.label)で録音を続けています"
             }
-        }
-        if !isRecording {
-            startedByDetector = false
         }
     }
 
@@ -338,23 +305,23 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     private func handleMeetingState(_ state: MeetingDetector.State) async {
-        switch state {
-        case .meeting:
-            if isStoppingCapture {
-                deferredDetectorStart = true
-                return
-            }
-            guard !isRecording else {
-                await switchToWebMeetingIfInPerson()
-                return
-            }
+        let action: RecordingLifecycle.MeetingAction = switch state {
+        case .meeting: lifecycle.meetingStarted()
+        case .idle: lifecycle.meetingEnded()
+        }
+        await perform(action)
+    }
+
+    private func perform(_ action: RecordingLifecycle.MeetingAction) async {
+        switch action {
+        case .none:
+            return
+        case .startRecording:
             await startDetectorRecording()
-        case .idle:
-            // Leave recordings started by hand alone — the meeting app releasing the
-            // microphone says nothing about whether that recording is finished.
-            guard isRecording, startedByDetector else { return }
-            startedByDetector = false
+        case .stopRecording:
             await stopRecording()
+        case .switchToWebMeeting:
+            await switchToWebMeetingIfInPerson()
         }
     }
 
@@ -479,8 +446,25 @@ final class AppModel: NSObject, ObservableObject {
     }
     #endif
 
-    private func startRecording(mode: TranscriptionMode? = nil) async {
-        guard !isRecording, !isStoppingCapture, !isTerminating, activeSession == nil else { return }
+    /// Claims the start in the lifecycle, runs it, and afterwards acts on any meeting
+    /// report that arrived while it was in progress.
+    private func startRecording(
+        mode: TranscriptionMode? = nil,
+        owner: RecordingLifecycle.Owner = .manual
+    ) async {
+        guard activeSession == nil, lifecycle.beginStart(owner: owner) else { return }
+        await performStart(mode: mode)
+        if lifecycle.phase == .starting {
+            // Gave up before capture began (no permission, no recognizer).
+            lifecycle.startFailed()
+        }
+        if lifecycle.takeMeetingRecheck() {
+            let meetingActive = if case .meeting = meetingDetector.state { true } else { false }
+            await perform(lifecycle.recheckAfterStart(meetingActive: meetingActive))
+        }
+    }
+
+    private func performStart(mode: TranscriptionMode?) async {
         errorMessage = nil
         showCurrentSession()
         let recordingMode = mode ?? selectedMode
@@ -627,7 +611,7 @@ final class AppModel: NSObject, ObservableObject {
                 startAnalyzerTask(for: channel, sessionID: recordingSession.id)
             }
 
-            isRecording = true
+            lifecycle.startSucceeded()
             statusMessage = recordingStatusMessage(for: recordingMode)
             startManualLimitIfNeeded()
             startSummaryLoop(for: recordingSession)
@@ -703,7 +687,7 @@ final class AppModel: NSObject, ObservableObject {
                     await channel.analyzer.cancelAndFinishNow()
                 }
             }
-            isRecording = false
+            lifecycle.startFailed()
             statusMessage = "録音を開始できません"
             errorMessage = "録音を開始できません: \(error.localizedDescription)"
         }
@@ -715,7 +699,7 @@ final class AppModel: NSObject, ObservableObject {
     private func startManualLimitIfNeeded() {
         manualLimitTask?.cancel()
         manualLimitTask = nil
-        guard !startedByDetector else { return }
+        guard lifecycle.owner == .manual else { return }
 
         let limit = manualRecordingLimit
         manualLimitTask = Task { [weak self] in
@@ -726,7 +710,7 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     private func stopAfterManualLimit() async {
-        guard isRecording else { return }
+        guard lifecycle.isRecording else { return }
         activeSession?.logger.appendEvent(
             type: "manual_recording_limit_reached",
             payload: ["limit_hours": "3"]
@@ -738,16 +722,15 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     private func stopRecording() async {
-        guard isRecording,
-              let finishing = sessionRegistry.beginFinishingActive() else { return }
+        guard lifecycle.isRecording,
+              let finishing = sessionRegistry.beginFinishingActive(),
+              lifecycle.beginStop() else { return }
         let recordingSession = finishing.session
 
         manualLimitTask?.cancel()
         manualLimitTask = nil
         recordingSession.summaryTask?.cancel()
         recordingSession.summaryTask = nil
-        isStoppingCapture = true
-        isRecording = false
         await meetingAudioCaptureManager.stop()
         for channel in recordingSession.channels {
             channel.continuation.finish()
@@ -755,15 +738,14 @@ final class AppModel: NSObject, ObservableObject {
         await screenshotCaptureManager.stop()
         await fullScreenCaptureManager.stop()
         isSavingScreenshots = false
-        isStoppingCapture = false
 
-        if let restart = pendingRestart {
-            pendingRestart = nil
-            deferredDetectorStart = false
+        switch lifecycle.captureReleased() {
+        case .restart(let restart):
             await restartAfterSwitch(restart)
-        } else if deferredDetectorStart {
-            deferredDetectorStart = false
+        case .detectorStart:
             await startDetectorRecording()
+        case .none:
+            break
         }
 
         for channel in recordingSession.channels {
@@ -817,7 +799,7 @@ final class AppModel: NSObject, ObservableObject {
         scheduleTitleUpgrades()
         // Skipped once the next meeting is already recording: a banner then would only
         // appear on a shared screen.
-        if !isRecording,
+        if !lifecycle.isRecording,
            !recordingSession.transcript.finalizedJapanese.isEmpty
             || !recordingSession.transcript.finalizedEnglish.isEmpty {
             TranscriptReadyNotice.post(
