@@ -90,6 +90,29 @@ final class AppModel: NSObject, ObservableObject {
         startInPersonReminders()
         registerTerminationGate()
         startMicrophoneWatch()
+        startSelfTestIfRequested()
+    }
+
+    /// 実機確認用の入口。環境変数 LIVE_DICTATION_SELF_TEST_SECONDS に秒数を入れて起動すると、
+    /// Web 会議・日本語のモードで録音を始め、その秒数で止めて保存を待ってから終了する。
+    /// メニューを押せない環境（リモートからの確認や CI の手前の通し確認）で、録音の開始から
+    /// 停止までを1回通すために使う。値が無いか正の数でなければ何もしない。
+    private func startSelfTestIfRequested() {
+        guard let raw = ProcessInfo.processInfo.environment["LIVE_DICTATION_SELF_TEST_SECONDS"],
+              let seconds = Double(raw), seconds > 0 else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.startRecording(mode: .japanese)
+            guard self.isRecording else {
+                NSLog("LiveDictation self-test: recording did not start: \(self.errorMessage ?? "unknown")")
+                NSApplication.shared.terminate(nil)
+                return
+            }
+            try? await Task.sleep(for: .seconds(seconds))
+            await self.stopRecording()
+            NSLog("LiveDictation self-test: finished after \(seconds)s")
+            NSApplication.shared.terminate(nil)
+        }
     }
 
     private func startMicrophoneWatch() {
