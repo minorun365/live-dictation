@@ -1427,10 +1427,17 @@ final class AppModel: NSObject, ObservableObject {
                 Return only the requested structured fields.
                 """
             )
+            // Xcode 27 の SDK で引数名が sampling: から samplingMode: に変わった。
+            // CI の macos-26 イメージは Xcode 26 系で samplingMode: を持たないため、コンパイラの版で呼び分ける。
+            #if compiler(>=6.4)
+            let titleOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 80)
+            #else
+            let titleOptions = GenerationOptions(sampling: .greedy, maximumResponseTokens: 80)
+            #endif
             let response = try await session.respond(
                 to: meetingTopicPrompt(for: condensedSource),
                 schema: try meetingTopicSchema(),
-                options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 80)
+                options: titleOptions
             )
             let topic = try response.content.value(String.self, forProperty: "topic")
             if let title = MeetingTitleFormatter.format(topic: topic) {
